@@ -344,9 +344,6 @@ const normalizeSession = s     => normalizeSessionFor(s, unitOfDistance());
 /** Notification speed → kph. The treadmill always reports metric. */
 const rawKph = raw => raw.current_speed / 1000;
 
-/** Command frame in the current screen unit. Pause/stop keep the protocol's
- *  default speed field, as they always have. */
-
 // ---- 5. Bluetooth ---------------------------------------------------------
 
 async function connectBluetooth() {

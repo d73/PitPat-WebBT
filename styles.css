@@ -59,8 +59,11 @@ a.github-link:focus-visible {
     border-radius: 8px;
     opacity: 0.65;
 }
-.github-link:hover {
+.github-link:hover,
+.github-link:focus-visible {
     opacity: 1;
+}
+.github-link:hover {
     background: var(--surface-2);
 }
 

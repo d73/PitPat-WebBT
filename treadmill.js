@@ -174,10 +174,8 @@ let runningState = STATE.STOPPED;
 let curTargetSpeed = 1000;  // treadmill speed command — kph × 1000 (unit-independent)
 
 let pendingCommand = null;  // queued packet, sent on next notification tick
-let latestCommand = null;
 let pendingSound = null;
 let soundState = 'unknown';
-let connectionGeneration = 0;
 let writeInFlight = null;
 
 let userDisconnect = false; // true while a disconnect the user asked for is in flight
@@ -217,7 +215,7 @@ let selectedDayKey = null;
 let profile = loadProfile();
 let wakeLock = null;
 let toastTimer = null;
-let writeRetry = null;
+let soundRetryVisible = false;
 
 /** Raw-frame capture for the Data tab. In memory only; see section 9. */
 const CAPTURE_MAX_FRAMES = 20_000;      // ~5.5 h at 1 Hz
@@ -348,8 +346,6 @@ const rawKph = raw => raw.current_speed / 1000;
 
 /** Command frame in the current screen unit. Pause/stop keep the protocol's
  *  default speed field, as they always have. */
-const packet = (type, speed = 1000) => makePacket(type, speed, unitMode);
-
 
 // ---- 5. Bluetooth ---------------------------------------------------------
 
@@ -394,7 +390,7 @@ async function openGatt() {
     connectBtn.textContent = 'Disconnect';
     updateRunningState(STATE.STOPPED);
     // Push the user's chosen unit to the treadmill on connect.
-    queueCommand(packet('set_speed', curTargetSpeed));
+    queueCommand('set_speed', curTargetSpeed);
     renderSound();
 }
 
@@ -407,13 +403,12 @@ function disconnectBluetooth() {
 
 function onDisconnected() {
     connected = false;
-    connectionGeneration++;
+    writeInFlight = null;
     notifyChar?.removeEventListener('characteristicvaluechanged', handleNotification);
     pendingCommand = null;
-    latestCommand = null;
     pendingSound = null;
     soundState = 'unknown';
-    clearWriteRetry();
+    clearSoundRetry();
     renderSound();
     detector.clearEvidence();
     renderInclineStatus();
@@ -531,49 +526,49 @@ function applyDetectedIncline(grade) {
     updateDashboard();
 }
 
-function queueCommand(bytes) {
-    clearWriteRetry('command');
-    latestCommand = pendingCommand = bytes;
+function queueCommand(type, speed = 1000) {
+    // A later motion input must not cancel a Stop waiting for the write slot.
+    if (pendingCommand?.type === 'stop' && type !== 'stop') return false;
+    pendingCommand = { type, bytes: makePacket(type, speed, unitMode) };
+    return true;
 }
 
 function queueSound(sound) {
     if (!connected || soundWritePending()) return;
-    clearWriteRetry('sound');
+    clearSoundRetry();
     pendingSound = sound;
     renderSound();
 }
 
 function soundWritePending() {
-    return writeInFlight?.sound != null && writeInFlight.generation === connectionGeneration;
+    return writeInFlight?.sound != null;
 }
 
 async function sendQueuedOrHeartbeat() {
     if (!connected || !writeChar || writeInFlight) return;
     const command = pendingCommand;
     const sound = command ? null : pendingSound;
-    const bytes = command ?? (sound === 'on' ? SOUND_ON : sound === 'off' ? SOUND_OFF : HEARTBEAT);
+    const bytes = command?.bytes ?? (sound === 'on' ? SOUND_ON : sound === 'off' ? SOUND_OFF : HEARTBEAT);
     if (command) pendingCommand = null;
     if (sound) pendingSound = null;
 
-    // Hold the guard through settlement, even if another notification arrives
-    // or the device disconnects and reconnects before the promise resolves.
-    const generation = connectionGeneration;
-    writeInFlight = { sound, generation };
+    // Hold the slot through settlement on this connection. Disconnect releases
+    // it, and a late settlement must leave the new connection's slot alone.
+    const write = { sound };
+    writeInFlight = write;
     if (sound) renderSound();
     try {
         await writeChar.writeValue(bytes);
-        if (sound && generation === connectionGeneration) soundState = `${sound}_sent`;
+        if (sound && writeInFlight === write) soundState = `${sound}_sent`;
     } catch (err) {
+        if (writeInFlight !== write) return;
         console.error('Bluetooth write failed:', err);
-        if (generation !== connectionGeneration) return;
-        if (sound) {
-            showWriteRetry('Sound command failed', 'sound', () => queueSound(sound));
-        } else if (command && latestCommand === command) {
-            showWriteRetry('Treadmill command failed', 'command', () => queueCommand(command));
-        }
+        if (sound) showSoundRetry(sound);
     } finally {
-        writeInFlight = null;
-        if (sound && generation === connectionGeneration) renderSound();
+        if (writeInFlight === write) {
+            writeInFlight = null;
+            if (sound) renderSound();
+        }
     }
 }
 
@@ -1649,32 +1644,31 @@ async function showCountdown() {
 }
 
 function showToast(message, timeout = 3500) {
-    if (writeRetry) return;
+    if (soundRetryVisible) return;
     toastEl.textContent = message;
     toastEl.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.hidden = true; }, timeout);
 }
 
-function showWriteRetry(message, type, retry) {
+function showSoundRetry(sound) {
     if (toastTimer) clearTimeout(toastTimer);
-    writeRetry = type;
+    soundRetryVisible = true;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'toast-retry';
     button.textContent = 'Retry';
     button.addEventListener('click', () => {
         if (!connected || !button.isConnected) return;
-        clearWriteRetry();
-        retry();
+        queueSound(sound);
     });
-    toastEl.replaceChildren(message, button);
+    toastEl.replaceChildren('Sound command failed', button);
     toastEl.hidden = false;
 }
 
-function clearWriteRetry(type = writeRetry) {
-    if (!writeRetry || writeRetry !== type) return;
-    writeRetry = null;
+function clearSoundRetry() {
+    if (!soundRetryVisible) return;
+    soundRetryVisible = false;
     toastEl.hidden = true;
     toastEl.replaceChildren();
 }
@@ -1682,18 +1676,17 @@ function clearWriteRetry(type = writeRetry) {
 function bumpSpeed(deltaUserValue) {
     if (!connected) return;
     setTargetSpeed(kuToUser(curTargetSpeed) + deltaUserValue);
-    queueCommand(packet('set_speed', curTargetSpeed));
+    queueCommand('set_speed', curTargetSpeed);
 }
 
 /** Start, or pause/resume if a run is already under way. */
 function toggleRun() {
     if (!connected) return;
     if (runningState === STATE.RUNNING) {
-        queueCommand(packet('pause'));
+        queueCommand('pause');
         return;
     }
-    showCountdown();
-    queueCommand(packet('start', curTargetSpeed));
+    if (queueCommand('start', curTargetSpeed)) showCountdown();
 }
 
 // ---- Speed presets --------------------------------------------------------
@@ -1714,7 +1707,7 @@ function renderPresets() {
         b.setAttribute('aria-pressed', String(active));
         b.addEventListener('click', () => {
             setTargetSpeed(v);
-            if (connected) queueCommand(packet('set_speed', curTargetSpeed));
+            if (connected) queueCommand('set_speed', curTargetSpeed);
         });
         presetRow.appendChild(b);
     }
@@ -1833,7 +1826,7 @@ connectBtn.addEventListener('click', () => connected ? disconnectBluetooth() : c
 // Start / Stop
 startBtn.addEventListener('click', toggleRun);
 stopBtn.addEventListener('click', () => {
-    if (connected) queueCommand(packet('stop'));
+    if (connected) queueCommand('stop');
 });
 
 // Speed buttons + slider
@@ -1844,7 +1837,7 @@ speedSlider.addEventListener('input', () => {
 });
 speedSlider.addEventListener('change', () => {
     setTargetSpeed(parseFloat(speedSlider.value));
-    if (connected) queueCommand(packet('set_speed', curTargetSpeed));
+    if (connected) queueCommand('set_speed', curTargetSpeed);
 });
 
 // Keyboard control: ←/→ (and ↑/↓ for speed's sake, ↓ doubles as pause) plus

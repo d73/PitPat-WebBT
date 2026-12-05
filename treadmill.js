@@ -27,7 +27,7 @@
 
 import {
     SERVICE_UUID, NOTIFY_CHAR_UUID, WRITE_CHAR_UUID,
-    STATE, HEARTBEAT, FRAME_FIELDS,
+    STATE, HEARTBEAT, FRAME_FIELDS, SOUND_OFF, SOUND_ON,
     decodeNotification, decodeExtended, toHex, makePacket, stepCounterDelta,
 } from './lib/protocol.js';
 
@@ -114,6 +114,8 @@ const weightUnitToggle   = $('weightUnitToggle');
 const heightUnitToggle   = $('heightUnitToggle');
 const settingsCancelBtn  = $('settingsCancelBtn');
 const settingsSaveBtn    = $('settingsSaveBtn');
+const soundToggle        = $('soundToggle');
+const soundStatus        = $('soundStatus');
 const tileChecks = {
     distance: $('tileDistance'),
     calories: $('tileCalories'),
@@ -172,6 +174,11 @@ let runningState = STATE.STOPPED;
 let curTargetSpeed = 1000;  // treadmill speed command — kph × 1000 (unit-independent)
 
 let pendingCommand = null;  // queued packet, sent on next notification tick
+let latestCommand = null;
+let pendingSound = null;
+let soundState = 'unknown';
+let connectionGeneration = 0;
+let writeInFlight = null;
 
 let userDisconnect = false; // true while a disconnect the user asked for is in flight
 let reconnectTimer = null;
@@ -210,6 +217,7 @@ let selectedDayKey = null;
 let profile = loadProfile();
 let wakeLock = null;
 let toastTimer = null;
+let writeRetry = null;
 
 /** Raw-frame capture for the Data tab. In memory only; see section 9. */
 const CAPTURE_MAX_FRAMES = 20_000;      // ~5.5 h at 1 Hz
@@ -386,7 +394,8 @@ async function openGatt() {
     connectBtn.textContent = 'Disconnect';
     updateRunningState(STATE.STOPPED);
     // Push the user's chosen unit to the treadmill on connect.
-    pendingCommand = packet('set_speed', curTargetSpeed);
+    queueCommand(packet('set_speed', curTargetSpeed));
+    renderSound();
 }
 
 function disconnectBluetooth() {
@@ -398,6 +407,14 @@ function disconnectBluetooth() {
 
 function onDisconnected() {
     connected = false;
+    connectionGeneration++;
+    notifyChar?.removeEventListener('characteristicvaluechanged', handleNotification);
+    pendingCommand = null;
+    latestCommand = null;
+    pendingSound = null;
+    soundState = 'unknown';
+    clearWriteRetry();
+    renderSound();
     detector.clearEvidence();
     renderInclineStatus();
     notifyChar = null;
@@ -514,14 +531,49 @@ function applyDetectedIncline(grade) {
     updateDashboard();
 }
 
-function sendQueuedOrHeartbeat() {
-    if (!writeChar) return;
-    if (pendingCommand) {
-        const cmd = pendingCommand;
-        pendingCommand = null;
-        writeChar.writeValue(cmd).catch(err => console.error('Command failed:', err));
-    } else {
-        writeChar.writeValue(HEARTBEAT).catch(err => console.error('Heartbeat failed:', err));
+function queueCommand(bytes) {
+    clearWriteRetry('command');
+    latestCommand = pendingCommand = bytes;
+}
+
+function queueSound(sound) {
+    if (!connected || soundWritePending()) return;
+    clearWriteRetry('sound');
+    pendingSound = sound;
+    renderSound();
+}
+
+function soundWritePending() {
+    return writeInFlight?.sound != null && writeInFlight.generation === connectionGeneration;
+}
+
+async function sendQueuedOrHeartbeat() {
+    if (!connected || !writeChar || writeInFlight) return;
+    const command = pendingCommand;
+    const sound = command ? null : pendingSound;
+    const bytes = command ?? (sound === 'on' ? SOUND_ON : sound === 'off' ? SOUND_OFF : HEARTBEAT);
+    if (command) pendingCommand = null;
+    if (sound) pendingSound = null;
+
+    // Hold the guard through settlement, even if another notification arrives
+    // or the device disconnects and reconnects before the promise resolves.
+    const generation = connectionGeneration;
+    writeInFlight = { sound, generation };
+    if (sound) renderSound();
+    try {
+        await writeChar.writeValue(bytes);
+        if (sound && generation === connectionGeneration) soundState = `${sound}_sent`;
+    } catch (err) {
+        console.error('Bluetooth write failed:', err);
+        if (generation !== connectionGeneration) return;
+        if (sound) {
+            showWriteRetry('Sound command failed', 'sound', () => queueSound(sound));
+        } else if (command && latestCommand === command) {
+            showWriteRetry('Treadmill command failed', 'command', () => queueCommand(command));
+        }
+    } finally {
+        writeInFlight = null;
+        if (sound && generation === connectionGeneration) renderSound();
     }
 }
 
@@ -1597,27 +1649,51 @@ async function showCountdown() {
 }
 
 function showToast(message, timeout = 3500) {
+    if (writeRetry) return;
     toastEl.textContent = message;
     toastEl.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.hidden = true; }, timeout);
 }
 
+function showWriteRetry(message, type, retry) {
+    if (toastTimer) clearTimeout(toastTimer);
+    writeRetry = type;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'toast-retry';
+    button.textContent = 'Retry';
+    button.addEventListener('click', () => {
+        if (!connected || !button.isConnected) return;
+        clearWriteRetry();
+        retry();
+    });
+    toastEl.replaceChildren(message, button);
+    toastEl.hidden = false;
+}
+
+function clearWriteRetry(type = writeRetry) {
+    if (!writeRetry || writeRetry !== type) return;
+    writeRetry = null;
+    toastEl.hidden = true;
+    toastEl.replaceChildren();
+}
+
 function bumpSpeed(deltaUserValue) {
     if (!connected) return;
     setTargetSpeed(kuToUser(curTargetSpeed) + deltaUserValue);
-    pendingCommand = packet('set_speed', curTargetSpeed);
+    queueCommand(packet('set_speed', curTargetSpeed));
 }
 
 /** Start, or pause/resume if a run is already under way. */
 function toggleRun() {
     if (!connected) return;
     if (runningState === STATE.RUNNING) {
-        pendingCommand = packet('pause');
+        queueCommand(packet('pause'));
         return;
     }
     showCountdown();
-    pendingCommand = packet('start', curTargetSpeed);
+    queueCommand(packet('start', curTargetSpeed));
 }
 
 // ---- Speed presets --------------------------------------------------------
@@ -1638,7 +1714,7 @@ function renderPresets() {
         b.setAttribute('aria-pressed', String(active));
         b.addEventListener('click', () => {
             setTargetSpeed(v);
-            if (connected) pendingCommand = packet('set_speed', curTargetSpeed);
+            if (connected) queueCommand(packet('set_speed', curTargetSpeed));
         });
         presetRow.appendChild(b);
     }
@@ -1651,6 +1727,18 @@ let modalHeightUnit = 'cm';
 let focusBeforeModal = null;
 
 const round1 = n => Math.round(n * 10) / 10;
+
+function renderSound() {
+    const sending = soundWritePending();
+    const labels = { unknown: 'Status unknown', on_sent: 'On (sent)', off_sent: 'Off (sent)' };
+    const label = !connected ? 'Connect to change sound'
+        : pendingSound || sending ? 'Sending…' : labels[soundState];
+    if (soundStatus.textContent !== label) soundStatus.textContent = label;
+    updateSegmentedActive(soundToggle, soundState.split('_')[0]);
+    soundToggle.querySelectorAll('button').forEach(button => {
+        button.disabled = !connected || sending;
+    });
+}
 
 function openSettings() {
     modalWeightUnit = profile.weightUnit;
@@ -1665,11 +1753,13 @@ function openSettings() {
     renderCalibrationList();
     focusBeforeModal = document.activeElement;
     settingsModal.hidden = false;
+    settingsModal.querySelector('.modal-card').append(toastEl);
     weightInput.focus();
 }
 
 function closeSettings() {
     settingsModal.hidden = true;
+    document.body.append(toastEl);
     focusBeforeModal?.focus?.();
     focusBeforeModal = null;
 }
@@ -1743,7 +1833,7 @@ connectBtn.addEventListener('click', () => connected ? disconnectBluetooth() : c
 // Start / Stop
 startBtn.addEventListener('click', toggleRun);
 stopBtn.addEventListener('click', () => {
-    if (connected) pendingCommand = packet('stop');
+    if (connected) queueCommand(packet('stop'));
 });
 
 // Speed buttons + slider
@@ -1754,7 +1844,7 @@ speedSlider.addEventListener('input', () => {
 });
 speedSlider.addEventListener('change', () => {
     setTargetSpeed(parseFloat(speedSlider.value));
-    if (connected) pendingCommand = packet('set_speed', curTargetSpeed);
+    if (connected) queueCommand(packet('set_speed', curTargetSpeed));
 });
 
 // Keyboard control: ←/→ (and ↑/↓ for speed's sake, ↓ doubles as pause) plus
@@ -1815,6 +1905,9 @@ wireSegmented(inclineToggle, setIncline);
 
 // Settings modal
 settingsBtn.addEventListener('click', openSettings);
+soundToggle.querySelectorAll('button').forEach(button => {
+    button.addEventListener('click', () => queueSound(button.dataset.value));
+});
 settingsCancelBtn.addEventListener('click', closeSettings);
 settingsSaveBtn.addEventListener('click', saveSettings);
 settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });

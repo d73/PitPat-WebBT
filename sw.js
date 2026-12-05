@@ -29,6 +29,7 @@ const ASSETS = [
     './manifest.json',
     './icon.svg',
     './icon-maskable.svg',
+    './GitHub_Invertocat_White.svg',
     './lib/protocol.js',
     './lib/units.js',
     './lib/sessions.js',
